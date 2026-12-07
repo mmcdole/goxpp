@@ -62,8 +62,9 @@ const xmlNSURI = "http://www.w3.org/XML/1998/namespace"
 
 // ExpectError reports a positional assertion failure: the parser was not on
 // the event or name the caller required. It is returned by Expect and
-// ExpectAll, and by the preconditions of NextTag, NextText, Skip and
-// DecodeElement. Want fields hold "*" where anything was acceptable.
+// ExpectAll, and by the preconditions of NextTag, NextText, Skip,
+// ForEachChild and DecodeElement. Want fields hold "*" where anything was
+// acceptable.
 type ExpectError struct {
 	WantEvent           EventType
 	WantSpace, WantName string
@@ -111,6 +112,7 @@ type Parser struct {
 	// behavior at its start tag.
 	pendingPop bool
 	docEnded   bool
+	seq        uint64
 	err        error
 }
 
@@ -140,6 +142,7 @@ func (p *Parser) NextToken() (EventType, error) {
 
 	p.applyPendingPop()
 	p.resetTokenState()
+	p.seq++
 
 	tok, err := p.decoder.Token()
 	if err != nil {
@@ -232,6 +235,7 @@ func (p *Parser) Skip() error {
 	}
 
 	name, space := p.name, p.space
+	p.seq++
 	if err := p.decoder.Skip(); err != nil {
 		p.resetTokenState()
 		if err == io.EOF {
@@ -257,7 +261,9 @@ func (p *Parser) Skip() error {
 //
 // If fn returns nil without consuming the child element (or after only
 // partially reading it), ForEachChild skips the remainder of the child
-// automatically so sibling iteration cannot desynchronize. If fn returns a
+// automatically so sibling iteration cannot desynchronize. If fn advances
+// past the child's matching EndTag, ForEachChild returns an error rather than
+// silently skipping siblings or leaving the parent element. If fn returns a
 // non-nil error, iteration stops and that error is returned unchanged.
 //
 // On nil return, the cursor is positioned on the parent element's matching
@@ -289,39 +295,34 @@ func (p *Parser) ForEachChild(fn func() error) error {
 			return fmt.Errorf("xpp: document ended inside <%s>: %w", parentName, io.ErrUnexpectedEOF)
 		case StartTag:
 			childDepth := p.depth
+			startSeq := p.seq
 			if err := fn(); err != nil {
 				return err
 			}
-			if err := p.finishChild(childDepth, parentName); err != nil {
+			if err := p.finishChild(childDepth, startSeq, parentName); err != nil {
 				return err
-			}
-			if p.event == EndTag && p.depth == parentDepth {
-				return nil
 			}
 		}
 	}
 }
 
-func (p *Parser) finishChild(childDepth int, parentName string) error {
+func (p *Parser) finishChild(childDepth int, startSeq uint64, parentName string) error {
 	if p.err != nil {
 		return p.err
 	}
-	if p.event == EndDocument {
-		return fmt.Errorf("xpp: document ended inside <%s>: %w", parentName, io.ErrUnexpectedEOF)
+	if p.seq == startSeq {
+		return p.Skip()
 	}
-	if p.depth < childDepth || (p.depth == childDepth && p.event == EndTag) {
+	if p.depth == childDepth && p.event == EndTag {
 		return nil
 	}
-	if p.depth == childDepth && p.event == StartTag {
-		return p.Skip()
+	if p.event == EndDocument || p.depth < childDepth || (p.depth == childDepth && p.event == StartTag) {
+		return fmt.Errorf("xpp: ForEachChild callback advanced past child element inside <%s>", parentName)
 	}
 	for p.depth > childDepth || (p.depth == childDepth && p.event != EndTag) {
 		if p.event == StartTag {
 			if err := p.Skip(); err != nil {
 				return err
-			}
-			if p.depth == childDepth {
-				return nil
 			}
 		}
 		tok, err := p.Next()
@@ -350,6 +351,7 @@ func (p *Parser) DecodeElement(v any) error {
 
 	start := p.startToken
 	name, space := p.name, p.space
+	p.seq++
 
 	if err := p.decoder.DecodeElement(v, &start); err != nil {
 		p.err = fmt.Errorf("xpp: parser state desynced by DecodeElement error: %w", err)

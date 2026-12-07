@@ -736,6 +736,35 @@ func TestForEachChildPartialReadAndErrors(t *testing.T) {
 	if err := p3.ForEachChild(func() error { return nil }); !errors.As(err, &ee) {
 		t.Fatalf("ForEachChild on EndTag err = %v, want *ExpectError", err)
 	}
+
+	// Callback over-advancing onto next sibling must error rather than silently drop it.
+	p4 := newParser(`<parent><a/><b/></parent>`)
+	advanceTo(t, p4, "parent")
+	if err := p4.ForEachChild(func() error {
+		if err := p4.Skip(); err != nil {
+			return err
+		}
+		_, err := p4.NextTag() // over-advances onto <b/>
+		return err
+	}); err == nil {
+		t.Fatal("ForEachChild should error when callback advances onto next sibling")
+	}
+
+	// Callback over-advancing past </parent> onto a parent sibling must error rather than leak.
+	p5 := newParser(`<doc><parent><child/></parent><sibling><leak/></sibling></doc>`)
+	advanceTo(t, p5, "parent")
+	if err := p5.ForEachChild(func() error {
+		if err := p5.Skip(); err != nil { // </child>
+			return err
+		}
+		if _, err := p5.NextTag(); err != nil { // </parent>
+			return err
+		}
+		_, err := p5.NextTag() // <sibling>
+		return err
+	}); err == nil {
+		t.Fatal("ForEachChild should error when callback escapes parent scope")
+	}
 }
 
 func FuzzParser(f *testing.F) {
