@@ -10,8 +10,9 @@ A lightweight XML pull parser for Go, inspired by [Java's XMLPullParser](http://
 ## Features
 
 - Pull-based parsing for fine-grained document control
-- Scoped namespace and xml:base tracking
-- Efficient navigation and element skipping
+- Scoped child iteration (`ForEachChild`) that auto-skips unhandled elements
+- Copy-on-write namespace and `xml:base` tracking
+- Fast subtree skipping (`Skip`) and typed struct decoding (`DecodeElement`)
 - Errors you can match with `errors.As` / `errors.Is`
 
 ## Installation
@@ -26,46 +27,57 @@ v1 remains available at `github.com/mmcdole/goxpp` and receives critical fixes o
 
 ```go
 import (
-    "encoding/xml"
+	"encoding/xml"
+	"fmt"
+	"os"
 
-    xpp "github.com/mmcdole/goxpp/v2"
+	xpp "github.com/mmcdole/goxpp/v2"
 )
 
-// Parse an RSS feed
-file, _ := os.Open("feed.rss")
+file, err := os.Open("feed.rss")
+if err != nil {
+	return err
+}
+defer file.Close()
+
 d := xml.NewDecoder(file)
 d.Strict = false
 p := xpp.New(d)
 
-// Find the channel element
-for tok, err := p.NextTag(); tok != xpp.EndDocument; tok, err = p.NextTag() {
-    if err != nil {
-        return err
-    }
-    if tok == xpp.StartTag && p.Name() == "channel" {
-        // Process channel contents
-        for tok, err = p.NextTag(); tok != xpp.EndTag; tok, err = p.NextTag() {
-            if err != nil {
-                return err
-            }
-            if tok == xpp.StartTag {
-                switch p.Name() {
-                case "title":
-                    title, _ := p.NextText()
-                    fmt.Printf("Feed: %s\n", title)
-                case "item":
-                    // Get the item title and skip the rest
-                    p.NextTag()
-                    title, _ := p.NextText()
-                    fmt.Printf("Item: %s\n", title)
-                    p.Skip()
-                default:
-                    p.Skip()
-                }
-            }
-        }
-        break
-    }
+// Advance to the <channel> element
+for tok, err := p.Next(); tok != xpp.EndDocument; tok, err = p.Next() {
+	if err != nil {
+		return err
+	}
+	if tok == xpp.StartTag && p.Name() == "channel" {
+		err = p.ForEachChild(func() error {
+			switch p.Name() {
+			case "title":
+				title, err := p.NextText()
+				if err != nil {
+					return err
+				}
+				fmt.Printf("Feed: %s\n", title)
+			case "item":
+				return p.ForEachChild(func() error {
+					if p.Name() == "title" {
+						title, err := p.NextText()
+						if err != nil {
+							return err
+						}
+						fmt.Printf("Item: %s\n", title)
+					}
+					// Unhandled child elements are skipped automatically.
+					return nil
+				})
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		break
+	}
 }
 ```
 

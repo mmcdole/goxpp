@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -833,6 +834,54 @@ func TestIsWhitespace(t *testing.T) {
 	if p.Event() != xpp.Text || !p.IsWhitespace() {
 		t.Fatalf("event %v IsWhitespace %v, want whitespace Text", p.Event(), p.IsWhitespace())
 	}
+}
+
+func ExampleParser_ForEachChild() {
+	doc := `<rss><channel>
+		<title>Example Feed</title>
+		<item><title>First Post</title><link>https://example.org/1</link></item>
+		<item><title>Second Post</title><link>https://example.org/2</link></item>
+	</channel></rss>`
+
+	d := xml.NewDecoder(strings.NewReader(doc))
+	p := xpp.New(d)
+
+	for tok, err := p.Next(); tok != xpp.EndDocument; tok, err = p.Next() {
+		if err != nil {
+			panic(err)
+		}
+		if tok == xpp.StartTag && p.Name() == "channel" {
+			if err := p.ForEachChild(func() error {
+				switch p.Name() {
+				case "title":
+					title, err := p.NextText()
+					if err != nil {
+						return err
+					}
+					fmt.Printf("Feed: %s\n", title)
+				case "item":
+					return p.ForEachChild(func() error {
+						if p.Name() == "title" {
+							title, err := p.NextText()
+							if err != nil {
+								return err
+							}
+							fmt.Printf("Item: %s\n", title)
+						}
+						return nil
+					})
+				}
+				return nil
+			}); err != nil {
+				panic(err)
+			}
+			break
+		}
+	}
+	// Output:
+	// Feed: Example Feed
+	// Item: First Post
+	// Item: Second Post
 }
 
 func makeBenchXML(items int) []byte {

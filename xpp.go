@@ -3,9 +3,9 @@
 //
 // The parser is a cursor: an advancement call (Next, NextToken, NextTag)
 // positions it on a token, and accessor methods (Event, Name, Space, Text,
-// Attrs, Depth) describe the token the parser is currently on. Convenience
-// methods (Expect, NextText, Skip, DecodeElement) operate on the current
-// token.
+// Attr, AttrNS, Attrs, Depth) describe the token the parser is currently on.
+// Convenience methods (Expect, NextText, Skip, ForEachChild, DecodeElement)
+// operate on the current token.
 package xpp
 
 import (
