@@ -251,6 +251,90 @@ func (p *Parser) Skip() error {
 	return nil
 }
 
+// ForEachChild requires the parser to be on a StartTag and invokes fn for
+// each direct child StartTag of that element, ignoring character data,
+// comments, processing instructions, and directives between children.
+//
+// If fn returns nil without consuming the child element (or after only
+// partially reading it), ForEachChild skips the remainder of the child
+// automatically so sibling iteration cannot desynchronize. If fn returns a
+// non-nil error, iteration stops and that error is returned unchanged.
+//
+// On nil return, the cursor is positioned on the parent element's matching
+// EndTag, consistent with NextText, Skip, and DecodeElement.
+func (p *Parser) ForEachChild(fn func() error) error {
+	if p.err != nil {
+		return p.err
+	}
+	if p.event != StartTag {
+		return p.expectErr(StartTag, "*", "*")
+	}
+	if fn == nil {
+		return p.Skip()
+	}
+
+	parentDepth := p.depth
+	parentName := p.name
+	for {
+		tok, err := p.Next()
+		if err != nil {
+			return err
+		}
+		switch tok {
+		case EndTag:
+			if p.depth == parentDepth {
+				return nil
+			}
+		case EndDocument:
+			return fmt.Errorf("xpp: document ended inside <%s>: %w", parentName, io.ErrUnexpectedEOF)
+		case StartTag:
+			childDepth := p.depth
+			if err := fn(); err != nil {
+				return err
+			}
+			if err := p.finishChild(childDepth, parentName); err != nil {
+				return err
+			}
+			if p.event == EndTag && p.depth == parentDepth {
+				return nil
+			}
+		}
+	}
+}
+
+func (p *Parser) finishChild(childDepth int, parentName string) error {
+	if p.err != nil {
+		return p.err
+	}
+	if p.event == EndDocument {
+		return fmt.Errorf("xpp: document ended inside <%s>: %w", parentName, io.ErrUnexpectedEOF)
+	}
+	if p.depth < childDepth || (p.depth == childDepth && p.event == EndTag) {
+		return nil
+	}
+	if p.depth == childDepth && p.event == StartTag {
+		return p.Skip()
+	}
+	for p.depth > childDepth || (p.depth == childDepth && p.event != EndTag) {
+		if p.event == StartTag {
+			if err := p.Skip(); err != nil {
+				return err
+			}
+			if p.depth == childDepth {
+				return nil
+			}
+		}
+		tok, err := p.Next()
+		if err != nil {
+			return err
+		}
+		if tok == EndDocument {
+			return fmt.Errorf("xpp: document ended inside <%s>: %w", parentName, io.ErrUnexpectedEOF)
+		}
+	}
+	return nil
+}
+
 // DecodeElement requires the parser to be on a StartTag and unmarshals the
 // element into v using encoding/xml. On success the cursor is left on the
 // element's end tag. On failure the decoder has stopped at an unknown
@@ -308,17 +392,17 @@ func (p *Parser) Depth() int { return p.depth }
 // through Attribute see the modification).
 func (p *Parser) Attrs() []xml.Attr { return p.attrs }
 
-// Attribute returns the value of the named attribute on the current
-// StartTag, or "" if absent. Matching is exact and prefers an un-namespaced
-// attribute; a namespaced attribute is returned only when no plain one
-// shares the local name.
-func (p *Parser) Attribute(name string) string {
+// Attr returns the value of the named attribute on the current StartTag and
+// reports whether it was present. Matching is exact and prefers an
+// un-namespaced attribute; a namespaced attribute is returned only when no
+// plain one shares the local name.
+func (p *Parser) Attr(name string) (string, bool) {
 	var fallback string
 	found := false
 	for _, attr := range p.attrs {
 		if attr.Name.Local == name {
 			if attr.Name.Space == "" {
-				return attr.Value
+				return attr.Value, true
 			}
 			if !found {
 				fallback = attr.Value
@@ -326,7 +410,38 @@ func (p *Parser) Attribute(name string) string {
 			}
 		}
 	}
-	return fallback
+	return fallback, found
+}
+
+// AttrNS returns the value of the first attribute on the current StartTag
+// matching namespace space and local name, and reports whether it was
+// present. Pass space == "" to match only un-namespaced attributes. Both
+// "xml" and "http://www.w3.org/XML/1998/namespace" match xml:* attributes.
+func (p *Parser) AttrNS(space, name string) (string, bool) {
+	wantXML := space == xmlNSURI || space == "xml"
+	for _, attr := range p.attrs {
+		if attr.Name.Local != name {
+			continue
+		}
+		if wantXML {
+			if attr.Name.Space == xmlNSURI || attr.Name.Space == "xml" {
+				return attr.Value, true
+			}
+			continue
+		}
+		if attr.Name.Space == space {
+			return attr.Value, true
+		}
+	}
+	return "", false
+}
+
+// Attribute returns the value of the named attribute on the current
+// StartTag, or "" if absent. See Attr to distinguish an absent attribute
+// from an empty one, or AttrNS to match a specific namespace.
+func (p *Parser) Attribute(name string) string {
+	v, _ := p.Attr(name)
+	return v
 }
 
 // IsWhitespace reports whether the current Text token is entirely

@@ -575,7 +575,7 @@ func TestSkipPrecondition(t *testing.T) {
 }
 
 func TestAttributePreference(t *testing.T) {
-	doc := `<root xmlns:o="http://other" o:href="WRONG" href="right" o:only="fallback"/>`
+	doc := `<root xmlns:o="http://other" o:href="WRONG" href="right" o:only="fallback" empty="" xml:lang="en"/>`
 	p := newParser(doc)
 	advanceTo(t, p, "root")
 
@@ -588,6 +588,200 @@ func TestAttributePreference(t *testing.T) {
 	if got := p.Attribute("absent"); got != "" {
 		t.Fatalf("Attribute(absent) = %q, want empty", got)
 	}
+
+	// Attr distinguishes empty from absent.
+	if got, ok := p.Attr("empty"); !ok || got != "" {
+		t.Fatalf("Attr(empty) = (%q, %v), want (\"\", true)", got, ok)
+	}
+	if got, ok := p.Attr("absent"); ok || got != "" {
+		t.Fatalf("Attr(absent) = (%q, %v), want (\"\", false)", got, ok)
+	}
+	if got, ok := p.Attr("href"); !ok || got != "right" {
+		t.Fatalf("Attr(href) = (%q, %v), want (\"right\", true)", got, ok)
+	}
+	if got, ok := p.Attr("only"); !ok || got != "fallback" {
+		t.Fatalf("Attr(only) = (%q, %v), want (\"fallback\", true)", got, ok)
+	}
+
+	// AttrNS matches exact namespace URI (or "" for unprefixed, or "xml"/xmlNSURI for xml:*).
+	if got, ok := p.AttrNS("http://other", "href"); !ok || got != "WRONG" {
+		t.Fatalf("AttrNS(http://other, href) = (%q, %v), want (\"WRONG\", true)", got, ok)
+	}
+	if got, ok := p.AttrNS("", "href"); !ok || got != "right" {
+		t.Fatalf("AttrNS(\"\", href) = (%q, %v), want (\"right\", true)", got, ok)
+	}
+	if _, ok := p.AttrNS("", "only"); ok {
+		t.Fatal("AttrNS(\"\", only) should not match namespaced attribute")
+	}
+	if got, ok := p.AttrNS("xml", "lang"); !ok || got != "en" {
+		t.Fatalf("AttrNS(xml, lang) = (%q, %v), want (\"en\", true)", got, ok)
+	}
+	if got, ok := p.AttrNS("http://www.w3.org/XML/1998/namespace", "lang"); !ok || got != "en" {
+		t.Fatalf("AttrNS(xmlNSURI, lang) = (%q, %v), want (\"en\", true)", got, ok)
+	}
+}
+
+func TestForEachChild(t *testing.T) {
+	doc := `<channel>
+		<title>My Feed</title>
+		<ignored><deep><nested/></deep></ignored>
+		<item><title>First</title><extra>ignored</extra></item>
+		<item><title>Second</title><count>7</count></item>
+		<empty/>
+	</channel>`
+	p := newParser(doc)
+	advanceTo(t, p, "channel")
+
+	var feedTitle string
+	var items []string
+	var sawEmpty bool
+	err := p.ForEachChild(func() error {
+		switch p.Name() {
+		case "title":
+			var err error
+			feedTitle, err = p.NextText()
+			return err
+		case "item":
+			return p.ForEachChild(func() error {
+				if p.Name() == "title" {
+					v, err := p.NextText()
+					if err != nil {
+						return err
+					}
+					items = append(items, v)
+				}
+				// Unhandled children (<extra>, <count>) are auto-skipped.
+				return nil
+			})
+		case "empty":
+			sawEmpty = true
+			return p.ForEachChild(func() error {
+				t.Fatal("empty element should have no children")
+				return nil
+			})
+		}
+		// Unhandled <ignored> is auto-skipped.
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ForEachChild: %v", err)
+	}
+	if feedTitle != "My Feed" {
+		t.Fatalf("feedTitle = %q, want My Feed", feedTitle)
+	}
+	if len(items) != 2 || items[0] != "First" || items[1] != "Second" {
+		t.Fatalf("items = %v, want [First Second]", items)
+	}
+	if !sawEmpty {
+		t.Fatal("never visited <empty/>")
+	}
+	if p.Event() != xpp.EndTag || p.Name() != "channel" {
+		t.Fatalf("cursor after ForEachChild = %v %q, want EndTag channel", p.Event(), p.Name())
+	}
+}
+
+func TestForEachChildPartialReadAndErrors(t *testing.T) {
+	// Partial read inside callback (e.g. reading only the first sub-element
+	// without skipping the rest) must still drain cleanly to the child's EndTag.
+	doc := `<root><item><title>A</title><rest><nested/></rest></item><item><title>B</title></item></root>`
+	p := newParser(doc)
+	advanceTo(t, p, "root")
+
+	var got []string
+	err := p.ForEachChild(func() error {
+		if p.Name() == "item" {
+			if _, err := p.NextTag(); err != nil {
+				return err
+			}
+			v, err := p.NextText()
+			if err != nil {
+				return err
+			}
+			got = append(got, v)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ForEachChild partial read: %v", err)
+	}
+	if len(got) != 2 || got[0] != "A" || got[1] != "B" {
+		t.Fatalf("got = %v, want [A B]", got)
+	}
+
+	// Callback error stops iteration and returns unchanged.
+	sentinel := errors.New("stop early")
+	p2 := newParser(`<root><a/><b/></root>`)
+	advanceTo(t, p2, "root")
+	visits := 0
+	if err := p2.ForEachChild(func() error {
+		visits++
+		return sentinel
+	}); !errors.Is(err, sentinel) || visits != 1 {
+		t.Fatalf("err=%v visits=%d, want sentinel/1", err, visits)
+	}
+
+	// Nil callback skips all children cleanly.
+	p3 := newParser(`<root><a/><b/></root>`)
+	advanceTo(t, p3, "root")
+	if err := p3.ForEachChild(nil); err != nil {
+		t.Fatalf("ForEachChild(nil): %v", err)
+	}
+	if p3.Event() != xpp.EndTag || p3.Name() != "root" {
+		t.Fatalf("cursor = %v %q, want EndTag root", p3.Event(), p3.Name())
+	}
+
+	// Precondition: must be on StartTag.
+	var ee *xpp.ExpectError
+	if err := p3.ForEachChild(func() error { return nil }); !errors.As(err, &ee) {
+		t.Fatalf("ForEachChild on EndTag err = %v, want *ExpectError", err)
+	}
+}
+
+func FuzzParser(f *testing.F) {
+	for _, seed := range []string{
+		`<root><a attr="1">hello</a><b/></root>`,
+		`<rss xmlns:dc="http://purl.org/dc/elements/1.1/" xml:base="https://example.org/dir/"><channel><item><dc:creator>A</dc:creator></item></channel></rss>`,
+		`<?xml version="1.0"?><!-- comment --><a xmlns="http://a"><b xml:base="sub/"><c/></b></a>`,
+		`<unclosed><nested>`,
+		``,
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, doc string) {
+		// Walk with NextToken.
+		d := xml.NewDecoder(strings.NewReader(doc))
+		d.Strict = false
+		p := xpp.New(d)
+		for {
+			tok, err := p.NextToken()
+			if err != nil || tok == xpp.EndDocument {
+				break
+			}
+			_ = p.Name()
+			_ = p.Space()
+			_ = p.Depth()
+			_ = p.BaseURL()
+			_, _ = p.Attr("href")
+			_, _ = p.AttrNS("xml", "lang")
+		}
+
+		// Walk root with ForEachChild (auto-skipping unhandled children).
+		d2 := xml.NewDecoder(strings.NewReader(doc))
+		d2.Strict = false
+		p2 := xpp.New(d2)
+		for {
+			tok, err := p2.Next()
+			if err != nil || tok == xpp.EndDocument {
+				break
+			}
+			if tok == xpp.StartTag {
+				_ = p2.ForEachChild(func() error {
+					return nil
+				})
+				break
+			}
+		}
+	})
 }
 
 func TestAttrsLiveMutation(t *testing.T) {
