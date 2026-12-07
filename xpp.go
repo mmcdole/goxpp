@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"strings"
 )
@@ -91,8 +92,8 @@ type nsDecl struct {
 // Parser is a cursor-style XML pull parser. Create one with New; the zero
 // value returns an error from every advancement call.
 type Parser struct {
-	decoder *xml.Decoder
-	token   xml.Token
+	decoder    *xml.Decoder
+	startToken xml.StartElement
 
 	event EventType
 	name  string
@@ -143,7 +144,6 @@ func (p *Parser) NextToken() (EventType, error) {
 	tok, err := p.decoder.Token()
 	if err != nil {
 		if err == io.EOF {
-			p.token = nil
 			p.event = EndDocument
 			p.docEnded = true
 			return p.event, nil
@@ -152,8 +152,7 @@ func (p *Parser) NextToken() (EventType, error) {
 		return p.event, err
 	}
 
-	p.token = xml.CopyToken(tok)
-	p.processToken(p.token)
+	p.processToken(tok)
 	return p.event, nil
 }
 
@@ -222,30 +221,34 @@ func (p *Parser) NextText() (string, error) {
 }
 
 // Skip requires the parser to be on a StartTag and consumes tokens through
-// the matching end tag. It is iterative (a depth counter rather than
-// recursion) so deeply nested input can't overflow the goroutine stack.
+// the matching end tag without allocating per-token state for skipped
+// descendants. On success the cursor is left on the skipped element's EndTag.
 func (p *Parser) Skip() error {
+	if p.err != nil {
+		return p.err
+	}
 	if p.event != StartTag {
 		return p.expectErr(StartTag, "*", "*")
 	}
-	depth := 0
-	for {
-		tok, err := p.NextToken()
-		if err != nil {
-			return err
+
+	name, space := p.name, p.space
+	if err := p.decoder.Skip(); err != nil {
+		p.resetTokenState()
+		if err == io.EOF {
+			p.event = EndDocument
+			p.docEnded = true
+			return fmt.Errorf("xpp: document ended while skipping element: %w", io.ErrUnexpectedEOF)
 		}
-		switch tok {
-		case StartTag:
-			depth++
-		case EndTag:
-			if depth == 0 {
-				return nil
-			}
-			depth--
-		case EndDocument:
-			return errors.New("xpp: document ended while skipping element")
-		}
+		p.err = err
+		return err
 	}
+
+	p.resetTokenState()
+	p.event = EndTag
+	p.name = name
+	p.space = space
+	p.pendingPop = true
+	return nil
 }
 
 // DecodeElement requires the parser to be on a StartTag and unmarshals the
@@ -261,7 +264,7 @@ func (p *Parser) DecodeElement(v any) error {
 		return p.expectErr(StartTag, "*", "*")
 	}
 
-	start := p.token.(xml.StartElement)
+	start := p.startToken
 	name, space := p.name, p.space
 
 	if err := p.decoder.DecodeElement(v, &start); err != nil {
@@ -274,7 +277,6 @@ func (p *Parser) DecodeElement(v any) error {
 	// describing the element until the next advancement, exactly as for an
 	// end tag delivered by NextToken.
 	p.resetTokenState()
-	p.token = nil
 	p.event = EndTag
 	p.name = name
 	p.space = space
@@ -371,13 +373,10 @@ func (p *Parser) ExpectAll(event EventType, space, name string) error {
 // element, with prefix case preserved. The default namespace is bound to
 // the empty prefix. The map is a snapshot, safe to retain and modify.
 func (p *Parser) Namespaces() map[string]string {
-	out := map[string]string{}
-	if n := len(p.nsStack); n > 0 {
-		for k, v := range p.nsStack[n-1].bindings {
-			out[k] = v
-		}
+	if n := len(p.nsStack); n > 0 && len(p.nsStack[n-1].bindings) > 0 {
+		return maps.Clone(p.nsStack[n-1].bindings)
 	}
-	return out
+	return map[string]string{}
 }
 
 // PrefixForURI returns the most recently declared in-scope prefix bound to
@@ -408,14 +407,15 @@ func (p *Parser) currentBinding(prefix string) (string, bool) {
 	return "", false
 }
 
-// BaseURL returns the xml:base in scope for the current element, or nil when
-// none is declared. Nested xml:base values resolve against their parent per
-// RFC 3986. An unparseable xml:base is treated as absent (the element
-// inherits its parent's base). Resolving document URLs against the base is
-// the caller's concern.
+// BaseURL returns a copy of the xml:base in scope for the current element, or
+// nil when none is declared. Nested xml:base values resolve against their
+// parent per RFC 3986. An unparseable xml:base is treated as absent (the
+// element inherits its parent's base). Resolving document URLs against the
+// base is the caller's concern.
 func (p *Parser) BaseURL() *url.URL {
-	if n := len(p.baseStack); n > 0 {
-		return p.baseStack[n-1]
+	if n := len(p.baseStack); n > 0 && p.baseStack[n-1] != nil {
+		cp := *p.baseStack[n-1]
+		return &cp
 	}
 	return nil
 }
@@ -423,12 +423,14 @@ func (p *Parser) BaseURL() *url.URL {
 func (p *Parser) processToken(t xml.Token) {
 	switch tt := t.(type) {
 	case xml.StartElement:
+		cp := tt.Copy()
+		p.startToken = cp
 		p.depth++
-		p.attrs = tt.Attr
-		p.name = tt.Name.Local
-		p.space = tt.Name.Space
+		p.attrs = cp.Attr
+		p.name = cp.Name.Local
+		p.space = cp.Name.Space
 		p.event = StartTag
-		p.pushNamespaces(tt)
+		p.pushNamespaces(cp)
 		p.pushBase()
 	case xml.EndElement:
 		p.name = tt.Name.Local
@@ -442,7 +444,7 @@ func (p *Parser) processToken(t xml.Token) {
 		p.text = string(tt)
 		p.event = Comment
 	case xml.ProcInst:
-		p.text = fmt.Sprintf("%s %s", tt.Target, string(tt.Inst))
+		p.text = tt.Target + " " + string(tt.Inst)
 		p.event = ProcessingInstruction
 	case xml.Directive:
 		p.text = string(tt)
@@ -465,6 +467,7 @@ func (p *Parser) applyPendingPop() {
 }
 
 func (p *Parser) resetTokenState() {
+	p.startToken = xml.StartElement{}
 	p.attrs = nil
 	p.name = ""
 	p.space = ""
@@ -472,24 +475,29 @@ func (p *Parser) resetTokenState() {
 }
 
 func (p *Parser) pushNamespaces(t xml.StartElement) {
-	merged := map[string]string{}
+	var parentBindings map[string]string
 	if n := len(p.nsStack); n > 0 {
-		for k, v := range p.nsStack[n-1].bindings {
-			merged[k] = v
-		}
+		parentBindings = p.nsStack[n-1].bindings
 	}
+
 	var decls []nsDecl
 	for _, attr := range t.Attr {
 		switch {
 		case attr.Name.Space == "xmlns":
-			d := nsDecl{prefix: attr.Name.Local, uri: strings.TrimSpace(attr.Value)}
-			merged[d.prefix] = d.uri
-			decls = append(decls, d)
+			decls = append(decls, nsDecl{prefix: attr.Name.Local, uri: strings.TrimSpace(attr.Value)})
 		case attr.Name.Space == "" && attr.Name.Local == "xmlns":
-			d := nsDecl{prefix: "", uri: strings.TrimSpace(attr.Value)}
-			merged[d.prefix] = d.uri
-			decls = append(decls, d)
+			decls = append(decls, nsDecl{prefix: "", uri: strings.TrimSpace(attr.Value)})
 		}
+	}
+	if len(decls) == 0 {
+		p.nsStack = append(p.nsStack, nsScope{bindings: parentBindings})
+		return
+	}
+
+	merged := make(map[string]string, len(parentBindings)+len(decls))
+	maps.Copy(merged, parentBindings)
+	for _, d := range decls {
+		merged[d.prefix] = d.uri
 	}
 	p.nsStack = append(p.nsStack, nsScope{bindings: merged, decls: decls})
 }
@@ -502,8 +510,8 @@ func (p *Parser) pushBase() {
 
 	var raw string
 	for _, attr := range p.attrs {
-		if attr.Name.Local == "base" && attr.Name.Space == xmlNSURI {
-			raw = attr.Value
+		if attr.Name.Local == "base" && (attr.Name.Space == xmlNSURI || attr.Name.Space == "xml") {
+			raw = strings.Trim(attr.Value, " \t\r\n")
 			break
 		}
 	}

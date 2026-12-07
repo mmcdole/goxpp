@@ -421,6 +421,37 @@ func TestBaseURLAbsent(t *testing.T) {
 	}
 }
 
+func TestBaseURLWhitespaceAndSnapshot(t *testing.T) {
+	p := newParser(`<root xml:base="  http://example.org/dir/  "><child/></root>`)
+	advanceTo(t, p, "root")
+	u := p.BaseURL()
+	if u == nil || u.String() != "http://example.org/dir/" {
+		t.Fatalf("BaseURL = %v, want http://example.org/dir/", u)
+	}
+	// Mutating the returned *url.URL must not affect the parser's stack.
+	u.Path = "/mutated"
+	advanceTo(t, p, "child")
+	if got := p.BaseURL().String(); got != "http://example.org/dir/" {
+		t.Fatalf("child BaseURL mutated to %q", got)
+	}
+}
+
+func TestSkipTruncatedPoisonsParser(t *testing.T) {
+	p := newParser(`<root><skipme><deep>`)
+	advanceTo(t, p, "skipme")
+	err := p.Skip()
+	if err == nil {
+		t.Fatal("Skip on truncated XML should error")
+	}
+	var serr *xml.SyntaxError
+	if !errors.As(err, &serr) {
+		t.Fatalf("Skip truncated err = %v, want *xml.SyntaxError", err)
+	}
+	if p.Err() == nil {
+		t.Fatal("Err() should be sticky after Skip error")
+	}
+}
+
 func TestExpect(t *testing.T) {
 	doc := `<a:Root xmlns:a="http://NS">v</a:Root>`
 	p := newParser(doc)
@@ -607,5 +638,60 @@ func TestIsWhitespace(t *testing.T) {
 	}
 	if p.Event() != xpp.Text || !p.IsWhitespace() {
 		t.Fatalf("event %v IsWhitespace %v, want whitespace Text", p.Event(), p.IsWhitespace())
+	}
+}
+
+func makeBenchXML(items int) []byte {
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
+	b.WriteString(`<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:media="http://search.yahoo.com/mrss/">` + "\n")
+	b.WriteString(`<channel><title>Bench Feed</title><link>https://example.org/</link>`)
+	for i := 0; i < items; i++ {
+		b.WriteString(`<item><title>Episode title here</title><link>https://example.org/ep</link>`)
+		b.WriteString(`<description>Some body text &amp; more text here</description>`)
+		b.WriteString(`<dc:creator>Jane Doe</dc:creator>`)
+		b.WriteString(`<media:thumbnail url="https://example.org/thumb.jpg" width="320" height="180"/>`)
+		b.WriteString(`</item>`)
+	}
+	b.WriteString(`</channel></rss>`)
+	return []byte(b.String())
+}
+
+func BenchmarkWalk(b *testing.B) {
+	data := makeBenchXML(100)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(data)))
+	for i := 0; i < b.N; i++ {
+		p := xpp.New(xml.NewDecoder(bytes.NewReader(data)))
+		for {
+			tok, err := p.Next()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if tok == xpp.EndDocument {
+				break
+			}
+		}
+	}
+}
+
+func BenchmarkSkip(b *testing.B) {
+	data := makeBenchXML(100)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(data)))
+	for i := 0; i < b.N; i++ {
+		p := xpp.New(xml.NewDecoder(bytes.NewReader(data)))
+		for {
+			tok, err := p.NextTag()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if tok == xpp.StartTag && p.Name() == "channel" {
+				if err := p.Skip(); err != nil {
+					b.Fatal(err)
+				}
+				break
+			}
+		}
 	}
 }
