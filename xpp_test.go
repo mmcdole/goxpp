@@ -767,6 +767,31 @@ func TestForEachChildPartialReadAndErrors(t *testing.T) {
 	}
 }
 
+func TestForEachChildDetectsReadIntoNextSibling(t *testing.T) {
+	for _, stop := range []string{"inside", "end"} {
+		t.Run(stop, func(t *testing.T) {
+			p := newParser(`<root><item/><item><title/></item></root>`)
+			advanceTo(t, p, "root")
+			err := p.ForEachChild(func() error {
+				if err := p.Skip(); err != nil {
+					return err
+				}
+				if _, err := p.NextTag(); err != nil {
+					return err
+				}
+				if stop == "end" {
+					return p.Skip()
+				}
+				_, err := p.NextTag()
+				return err
+			})
+			if err == nil || !strings.Contains(err.Error(), "advanced past child") {
+				t.Fatalf("ForEachChild returned %v, want an error for reading past the first item", err)
+			}
+		})
+	}
+}
+
 func FuzzParser(f *testing.F) {
 	for _, seed := range []string{
 		`<root><a attr="1">hello</a><b/></root>`,
