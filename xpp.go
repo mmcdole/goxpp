@@ -82,6 +82,7 @@ func (e *ExpectError) Error() string {
 // view, plus the element's own declarations in document order (needed for
 // PrefixForURI's most-recently-declared rule).
 type nsScope struct {
+	startSeq uint64 // Sequence number of the StartTag that opened this scope.
 	bindings map[string]string
 	decls    []nsDecl
 }
@@ -313,10 +314,10 @@ func (p *Parser) finishChild(childDepth int, startSeq uint64, parentName string)
 	if p.seq == startSeq {
 		return p.Skip()
 	}
-	if p.depth == childDepth && p.event == EndTag {
-		return nil
-	}
-	if p.event == EndDocument || p.depth < childDepth || (p.depth == childDepth && p.event == StartTag) {
+	// A sibling's end tag or one of its descendants can have the same
+	// depth as a valid partial read. Check that the original child is
+	// still in scope, including while positioned on its own end tag.
+	if p.event == EndDocument || p.depth < childDepth || p.nsStack[childDepth-1].startSeq != startSeq {
 		return fmt.Errorf("xpp: ForEachChild callback advanced past child element inside <%s>", parentName)
 	}
 	for p.depth > childDepth || (p.depth == childDepth && p.event != EndTag) {
@@ -607,7 +608,7 @@ func (p *Parser) pushNamespaces(t xml.StartElement) {
 		}
 	}
 	if len(decls) == 0 {
-		p.nsStack = append(p.nsStack, nsScope{bindings: parentBindings})
+		p.nsStack = append(p.nsStack, nsScope{startSeq: p.seq, bindings: parentBindings})
 		return
 	}
 
@@ -616,7 +617,7 @@ func (p *Parser) pushNamespaces(t xml.StartElement) {
 	for _, d := range decls {
 		merged[d.prefix] = d.uri
 	}
-	p.nsStack = append(p.nsStack, nsScope{bindings: merged, decls: decls})
+	p.nsStack = append(p.nsStack, nsScope{startSeq: p.seq, bindings: merged, decls: decls})
 }
 
 func (p *Parser) pushBase() {

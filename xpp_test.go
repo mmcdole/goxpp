@@ -681,6 +681,50 @@ func TestForEachChild(t *testing.T) {
 	}
 }
 
+func TestForEachChildRejectsOverreadIntoSibling(t *testing.T) {
+	for _, tc := range []struct {
+		name, sibling string
+		wantEvent     xpp.EventType
+		wantName      string
+		nextEnd       string
+	}{
+		{"end tag", `<item/>`, xpp.EndTag, "item", "root"},
+		{"shadowed namespace", `<item xmlns="urn:local"/>`, xpp.EndTag, "item", "root"},
+		{"text", `<item>one &amp; two</item>`, xpp.Text, "", "item"},
+		{"descendant", `<item><nested/></item>`, xpp.StartTag, "nested", "nested"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newParser(`<root xmlns="urn:root"><item/>` + tc.sibling + `</root>`)
+			advanceTo(t, p, "root")
+			err := p.ForEachChild(func() error {
+				advanceTo(t, p, "item") // Move to the second, identically named child.
+				if _, err := p.Next(); err != nil {
+					t.Fatal(err)
+				}
+				return nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "advanced past child") {
+				t.Fatalf("ForEachChild returned %v, want an error for reading past the first item", err)
+			}
+			if p.Err() != nil {
+				t.Fatalf("callback overread poisoned the parser: %v", p.Err())
+			}
+			if p.Event() != tc.wantEvent || p.Name() != tc.wantName {
+				t.Fatalf("cursor = %v %q, want %v %q", p.Event(), p.Name(), tc.wantEvent, tc.wantName)
+			}
+			if _, err := p.NextTag(); err != nil {
+				t.Fatalf("NextTag after callback overread: %v", err)
+			}
+			if err := p.ExpectAll(xpp.EndTag, "urn:root", tc.nextEnd); err != nil {
+				t.Fatal(err)
+			}
+			if got := p.Namespaces()[""]; got != "urn:root" {
+				t.Fatalf("default namespace after resuming = %q, want urn:root", got)
+			}
+		})
+	}
+}
+
 func TestForEachChildPartialReadAndErrors(t *testing.T) {
 	// Partial read inside callback (e.g. reading only the first sub-element
 	// without skipping the rest) must still drain cleanly to the child's EndTag.
